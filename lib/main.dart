@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -7,10 +8,27 @@ import 'package:gal/gal.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:flutter/services.dart' show rootBundle, ByteData;
+import 'package:flutter_serial_communication/flutter_serial_communication.dart';
+import 'package:flutter_serial_communication/models/device_info.dart';
 
 void main() {
   runApp(const StegoApp());
 }
+
+// یک رویداد یکتا برای هر پیام USB؛ حتی اگر دو پیام پشت‌سرهم یکسان باشند.
+class UsbHexPacket {
+  final String hex;
+  final int sequence;
+  const UsbHexPacket(this.hex, this.sequence);
+}
+
+final ValueNotifier<UsbHexPacket?> usbHexPacketNotifier =
+    ValueNotifier<UsbHexPacket?>(null);
+int _usbHexSequence = 0;
+
+// اتصال USB مستقل برای صفحهٔ آشکارسازی و ارسال دادهٔ استخراج‌شده به ESP32.
+final GlobalKey<_UsbHexPanelState> _decodingUsbKey =
+    GlobalKey<_UsbHexPanelState>();
 
 // تبدیل ۳۲ کاراکتر Hex به ۱۲۸ بیت باینری
 String hexToBinary(String hex) {
@@ -126,8 +144,22 @@ class EncodingScreen extends StatelessWidget {
             ],
           ),
         ),
-        body: const TabBarView(
-          children: [TextEncodingTab(), ImageEncodingTab()],
+        body: Column(
+          children: [
+            UsbHexPanel(
+              onHexReceived: (hex) {
+                usbHexPacketNotifier.value = UsbHexPacket(
+                  hex,
+                  ++_usbHexSequence,
+                );
+              },
+            ),
+            const Expanded(
+              child: TabBarView(
+                children: [TextEncodingTab(), ImageEncodingTab()],
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -155,6 +187,7 @@ class _TextEncodingTabState extends State<TextEncodingTab> {
   @override
   void initState() {
     super.initState();
+    usbHexPacketNotifier.addListener(_onUsbHexPacket);
     // متن کاور طولانی که هر ۱۲۸ کلمه پایه (مقدار index 0 جفت‌ها) را یکبار دارد
     _coverTextController.text =
         "The quick student built a big project with a smart start. "
@@ -220,12 +253,29 @@ class _TextEncodingTabState extends State<TextEncodingTab> {
     }
   }
 
+  void _onUsbHexPacket() {
+    final packet = usbHexPacketNotifier.value;
+    if (!mounted || packet == null) return;
+    _hexController.text = packet.hex;
+    setState(() => _error = '');
+    _encode();
+  }
+
+  @override
+  void dispose() {
+    usbHexPacketNotifier.removeListener(_onUsbHexPacket);
+    _hexController.dispose();
+    _coverTextController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16.0),
       child: Column(
         children: [
+          const SizedBox(height: 12),
           TextField(
             controller: _hexController,
             maxLength: 32,
@@ -321,7 +371,23 @@ class _ImageEncodingTabState extends State<ImageEncodingTab> {
   @override
   void initState() {
     super.initState();
+    usbHexPacketNotifier.addListener(_onUsbHexPacket);
     _loadSelectedImage();
+  }
+
+  void _onUsbHexPacket() {
+    final packet = usbHexPacketNotifier.value;
+    if (!mounted || packet == null) return;
+    _hexController.text = packet.hex;
+    setState(() => _error = '');
+    _encode();
+  }
+
+  @override
+  void dispose() {
+    usbHexPacketNotifier.removeListener(_onUsbHexPacket);
+    _hexController.dispose();
+    super.dispose();
   }
 
   // بارگذاری تصویر انتخاب‌شده از assets
@@ -334,6 +400,11 @@ class _ImageEncodingTabState extends State<ImageEncodingTab> {
         _stegoImageBytes = null; // پاکسازی خروجی قبلی در صورت تغییر تصویر
         _error = '';
       });
+      // اگر Hex قبلاً دریافت شده باشد، بعد از آماده شدن تصویر خودکار اجرا کن.
+      final hex = _hexController.text.trim();
+      if (hex.length == 32 && RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(hex)) {
+        await _encode();
+      }
     } catch (e) {
       setState(() {
         _error = 'خطا در بارگذاری تصویر';
@@ -407,6 +478,7 @@ class _ImageEncodingTabState extends State<ImageEncodingTab> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          const SizedBox(height: 12),
           TextField(
             controller: _hexController,
             maxLength: 32,
@@ -578,6 +650,8 @@ class _DecodingScreenState extends State<DecodingScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            UsbHexPanel(key: _decodingUsbKey, onHexReceived: (_) {}),
+            const SizedBox(height: 12),
             const Text(
               'آشکار سازی از متن',
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
@@ -603,6 +677,16 @@ class _DecodingScreenState extends State<DecodingScreen> {
                 style: const TextStyle(
                   fontWeight: FontWeight.bold,
                   color: Colors.indigo,
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: () => _decodingUsbKey.currentState
+                      ?.sendDataToEsp32(_decodedHexFromText),
+                  icon: const Icon(Icons.usb),
+                  label: const Text('ارسال مقدار استخراج‌شده به ESP32 با USB'),
                 ),
               ),
             ],
@@ -631,7 +715,275 @@ class _DecodingScreenState extends State<DecodingScreen> {
                   color: Colors.indigo,
                 ),
               ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: () => _decodingUsbKey.currentState
+                      ?.sendDataToEsp32(_decodedHexFromImage),
+                  icon: const Icon(Icons.usb),
+                  label: const Text('ارسال مقدار استخراج‌شده به ESP32 با USB'),
+                ),
+              ),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// =============================================================================
+// USB SERIAL INPUT: دریافت ۳۲ کاراکتر Hex از ESP32
+// =============================================================================
+class UsbHexPanel extends StatefulWidget {
+  final ValueChanged<String> onHexReceived;
+
+  const UsbHexPanel({super.key, required this.onHexReceived});
+
+  @override
+  State<UsbHexPanel> createState() => _UsbHexPanelState();
+}
+
+class _UsbHexPanelState extends State<UsbHexPanel> {
+  final FlutterSerialCommunication _serial = FlutterSerialCommunication();
+  final List<DeviceInfo> _devices = [];
+  StreamSubscription<dynamic>? _messageSubscription;
+  StreamSubscription<dynamic>? _connectionSubscription;
+
+  DeviceInfo? _selectedDevice;
+  bool _connected = false;
+  bool _scanning = false;
+  String _buffer = '';
+  String _status = 'برای دریافت داده، ESP32 را با USB متصل کنید.';
+
+  @override
+  void initState() {
+    super.initState();
+
+    _messageSubscription = _serial
+        .getSerialMessageListener()
+        .receiveBroadcastStream()
+        .listen(
+          _onSerialData,
+          onError: (e) {
+            if (mounted) setState(() => _status = 'خطای دریافت USB: $e');
+          },
+        );
+
+    _connectionSubscription = _serial
+        .getDeviceConnectionListener()
+        .receiveBroadcastStream()
+        .listen((event) {
+          if (!mounted) return;
+          setState(() {
+            _connected = event == true;
+            if (!_connected) {
+              _selectedDevice = null;
+              _buffer = '';
+            }
+            _status = _connected
+                ? 'USB متصل است؛ منتظر ۳۲ رقم Hex...'
+                : 'اتصال USB برقرار نیست.';
+          });
+        });
+  }
+
+  Future<void> _scanDevices() async {
+    setState(() {
+      _scanning = true;
+      _status = 'در حال جست‌وجوی دستگاه‌ها...';
+    });
+    try {
+      final devices = await _serial.getAvailableDevices();
+      if (!mounted) return;
+      setState(() {
+        _devices
+          ..clear()
+          ..addAll(devices);
+        _scanning = false;
+        _status = devices.isEmpty
+            ? 'دستگاهی پیدا نشد. کابل و مجوز USB را بررسی کنید.'
+            : 'یک دستگاه را برای اتصال انتخاب کنید.';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _scanning = false;
+        _status = 'خطا در جست‌وجوی دستگاه‌ها: $e';
+      });
+    }
+  }
+
+  Future<void> _connect(DeviceInfo device) async {
+    setState(() => _status = 'در حال اتصال به ${device.productName}...');
+    try {
+      final success = await _serial.connect(device, 115200);
+      if (!mounted) return;
+      setState(() {
+        if (success) {
+          _selectedDevice = device;
+          _connected = true;
+          _buffer = '';
+          _status = 'متصل به ${device.productName}؛ منتظر داده Hex هستیم.';
+        } else {
+          _status = 'اتصال ناموفق بود.';
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _status = 'خطا در اتصال: $e');
+    }
+  }
+
+  Future<void> _disconnect() async {
+    try {
+      await _serial.disconnect();
+    } catch (e) {
+      if (mounted) setState(() => _status = 'خطا هنگام قطع اتصال: $e');
+    }
+  }
+
+  Future<void> sendDataToEsp32(String data) async {
+    final payload = data.trim();
+    if (payload.isEmpty) {
+      if (mounted) setState(() => _status = 'داده‌ای برای ارسال وجود ندارد.');
+      return;
+    }
+    if (!_connected) {
+      if (mounted)
+        setState(
+          () => _status = 'ابتدا ESP32 را از همین صفحه با USB متصل کنید.',
+        );
+      return;
+    }
+    try {
+      // پایان خط برای سازگاری با دریافت خط‌به‌خط در ESP32 اضافه می‌شود.
+      final sent = await _serial.write(
+        Uint8List.fromList(utf8.encode('$payload\n')),
+      );
+      if (!mounted) return;
+      setState(() {
+        _status = sent
+            ? 'ارسال موفق به ESP32: $payload'
+            : 'ارسال به ESP32 ناموفق بود.';
+      });
+    } catch (e) {
+      if (mounted) setState(() => _status = 'خطا در ارسال USB: $e');
+    }
+  }
+
+  void _onSerialData(dynamic event) {
+    String chunk;
+    try {
+      if (event is List) {
+        chunk = utf8.decode(List<int>.from(event), allowMalformed: true);
+      } else if (event is String) {
+        chunk = event;
+      } else {
+        chunk = event.toString();
+      }
+    } catch (_) {
+      chunk = event.toString();
+    }
+
+    // Serial.println در ESP32 پایان هر پیام را با newline مشخص می‌کند.
+    // بافر کردن، دریافت تکه‌تکه‌شده از USB را پشتیبانی می‌کند.
+    _buffer += chunk;
+    if (_buffer.length > 4096) {
+      _buffer = _buffer.substring(_buffer.length - 256);
+    }
+
+    while (true) {
+      final newlineIndex = _buffer.indexOf('\n');
+      if (newlineIndex < 0) break;
+
+      var line = _buffer.substring(0, newlineIndex).replaceAll('\r', '').trim();
+      _buffer = _buffer.substring(newlineIndex + 1);
+      if (line.isEmpty) continue;
+      if (line.startsWith('HEX:')) line = line.substring(4).trim();
+
+      // فقط یک خط کامل با دقیقاً ۳۲ رقم Hex پذیرفته می‌شود.
+      if (RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(line)) {
+        widget.onHexReceived(line.toUpperCase());
+        if (mounted) {
+          setState(
+            () => _status =
+                'دریافت موفق: ۳۲ کاراکتر Hex؛ استگانوگرافی خودکار اجرا شد.',
+          );
+        }
+      } else if (RegExp(r'^[0-9a-fA-F]+$').hasMatch(line)) {
+        if (mounted) {
+          setState(
+            () => _status =
+                'خط Hex دریافت شد اما طول آن ${line.length} کاراکتر است؛ فقط ۳۲ کاراکتر پذیرفته می‌شود.',
+          );
+        }
+      }
+      // پیام‌های متنی راه‌اندازی ESP32 نادیده گرفته می‌شوند.
+    }
+  }
+
+  @override
+  void dispose() {
+    _messageSubscription?.cancel();
+    _connectionSubscription?.cancel();
+    if (_connected) {
+      _serial.disconnect();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'ورودی USB از ESP32',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 6),
+            Text(_status, style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: (_scanning || _connected) ? null : _scanDevices,
+                  icon: _scanning
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.usb),
+                  label: const Text('جست‌وجوی USB'),
+                ),
+                if (_connected)
+                  OutlinedButton.icon(
+                    onPressed: _disconnect,
+                    icon: const Icon(Icons.link_off),
+                    label: const Text('قطع اتصال'),
+                  ),
+              ],
+            ),
+            if (!_connected && _devices.isNotEmpty)
+              ..._devices.map(
+                (device) => ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(device.productName),
+                  trailing: TextButton(
+                    onPressed: () => _connect(device),
+                    child: const Text('اتصال'),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
